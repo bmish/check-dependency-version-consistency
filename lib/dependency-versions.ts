@@ -1,4 +1,4 @@
-import editJsonFile from 'edit-json-file';
+import { readFileSync, writeFileSync } from 'node:fs';
 import semver from 'semver';
 import { DEFAULT_DEP_TYPES } from './defaults.js';
 import { Package } from './package.js';
@@ -236,26 +236,136 @@ export function filterOutIgnoredDependencies(
   return mismatchingVersions;
 }
 
+/**
+ * Finds the span of the string value of `key` inside the top-level object `section`.
+ * Works on the raw text so that duplicate keys (such as `//` comments) and formatting are kept.
+ * Returns the offsets of the contents between the quotes, or undefined if not found.
+ */
+function findDependencyValueSpan(
+  source: string,
+  section: string,
+  key: string,
+): { start: number; end: number } | undefined {
+  let index = 0;
+  function skipWhitespace() {
+    while (index < source.length && /\s/.test(source[index] as string)) {
+      index++;
+    }
+  }
+  // Reads a string starting at the opening quote and returns its decoded value.
+  function readString(): { value: string; start: number; end: number } {
+    const start = index + 1;
+    index++;
+    while (index < source.length && source[index] !== '"') {
+      index += source[index] === '\\' ? 2 : 1;
+    }
+    const end = index;
+    index++;
+    return {
+      value: JSON.parse(source.slice(start - 1, end + 1)) as string,
+      start,
+      end,
+    };
+  }
+  // Skips one JSON value of any type.
+  function skipValue() {
+    skipWhitespace();
+    const char = source[index];
+    if (char === '"') {
+      readString();
+    } else if (char === '{' || char === '[') {
+      let depth = 0;
+      while (index < source.length) {
+        const current = source[index];
+        if (current === '"') {
+          readString();
+          continue;
+        }
+        if (current === '{' || current === '[') {
+          depth++;
+        } else if (current === '}' || current === ']') {
+          depth--;
+          if (depth === 0) {
+            index++;
+            return;
+          }
+        }
+        index++;
+      }
+    } else {
+      while (
+        index < source.length &&
+        !/[\s,\]}]/.test(source[index] as string)
+      ) {
+        index++;
+      }
+    }
+  }
+
+  skipWhitespace();
+  if (source[index] !== '{') {
+    return undefined;
+  }
+  index++;
+  while (index < source.length) {
+    skipWhitespace();
+    if (source[index] === '}') {
+      return undefined;
+    }
+    if (source[index] === ',') {
+      index++;
+      continue;
+    }
+    const name = readString().value;
+    skipWhitespace();
+    index++; // ':'
+    skipWhitespace();
+    if (name !== section || source[index] !== '{') {
+      skipValue();
+      continue;
+    }
+    index++;
+    while (index < source.length) {
+      skipWhitespace();
+      if (source[index] === '}') {
+        return undefined;
+      }
+      if (source[index] === ',') {
+        index++;
+        continue;
+      }
+      const dependency = readString().value;
+      skipWhitespace();
+      index++; // ':'
+      skipWhitespace();
+      if (dependency === key && source[index] === '"') {
+        const value = readString();
+        return { start: value.start, end: value.end };
+      }
+      skipValue();
+    }
+  }
+  return undefined;
+}
+
 function writeDependencyVersion(
   packageJsonPath: string,
-  packageJsonEndsInNewline: boolean,
   type: DependencyType,
   dependencyName: string,
   newVersion: string,
 ) {
-  const packageJsonEditor = editJsonFile(packageJsonPath, {
-    autosave: true,
-    stringify_eol: packageJsonEndsInNewline, // If a newline at end of file exists, keep it.
-  });
-
-  packageJsonEditor.set(
-    `${type}.${dependencyName.replaceAll(
-      '.', // Escape dots to avoid creating unwanted nested properties.
-      String.raw`\.`,
-    )}`,
-    newVersion,
-    { preservePaths: false }, // Disable `preservePaths` so that nested dependency names (i.e. @types/jest) won't prevent the intentional dot in the path we provide from working.
-  );
+  // Edit the version in place instead of re-serializing the file, which would
+  // drop all but the last of any duplicate keys, such as `//` comments.
+  const source = readFileSync(packageJsonPath, 'utf8');
+  const span = findDependencyValueSpan(source, type, dependencyName);
+  if (!span) {
+    return;
+  }
+  const updated =
+    source.slice(0, span.start) +
+    JSON.stringify(newVersion).slice(1, -1) +
+    source.slice(span.end);
+  writeFileSync(packageJsonPath, updated);
 }
 
 export function fixVersionsMismatching(
@@ -323,7 +433,6 @@ export function fixVersionsMismatching(
           if (!dryrun) {
             writeDependencyVersion(
               package_.pathPackageJson,
-              package_.packageJsonEndsInNewline,
               type,
               mismatchingVersion.dependency,
               fixedVersion,
