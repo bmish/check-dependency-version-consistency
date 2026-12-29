@@ -1200,4 +1200,57 @@ describe('Utils | dependency-versions', function () {
       });
     });
   });
+
+  describe('#fixVersionsMismatching with duplicate "//" comment keys', function () {
+    const rootPackageJson = `{
+  "name": "root",
+  "workspaces": ["*"],
+  "devDependencies": {
+    "//": "comment about foo",
+    "foo": "^1.2.3",
+    "//": "comment about bar",
+    "bar": "^4.5.6",
+    "//": "comment about baz",
+    "baz": "^7.8.9"
+  }
+}
+`;
+    const package1PackageJson = `{
+    "name": "package1",
+    "dependencies": {
+        "//": "keep me",
+        "foo": "^2.0.0"
+    },
+    "devDependencies": {
+        "foo": "^1.0.0"
+    }
+}
+`;
+
+    beforeEach(function () {
+      mockFs({
+        'package.json': rootPackageJson,
+        package1: { 'package.json': package1PackageJson },
+      });
+    });
+
+    afterEach(function () {
+      mockFs.restore();
+    });
+
+    it('keeps every "//" comment and the formatting when fixing versions', function () {
+      const packages = getPackagesHelper('.');
+      const versionsMismatching = calculateDependenciesAndVersions(
+        calculateVersionsForEachDependency(packages),
+      );
+      fixVersionsMismatching(packages, versionsMismatching);
+
+      expect(readFileSync('package.json', 'utf8')).toBe(
+        rootPackageJson.replace('"foo": "^1.2.3"', '"foo": "^2.0.0"'),
+      );
+      expect(readFileSync('package1/package.json', 'utf8')).toBe(
+        package1PackageJson.replace('"foo": "^1.0.0"', '"foo": "^2.0.0"'),
+      );
+    });
+  });
 });
